@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>现货网格模拟</title>
+<style>
+:root{color-scheme:light;--bg:#f3f6f8;--card:#fff;--ink:#14232e;--line:#d5dfe5;--buy:#08745c;--sell:#c25a00}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101c25;--card:#172833;--ink:#e6eef2;--line:#2b404d;--buy:#4fd1b0;--sell:#ffa657}}
+body{margin:0 auto;max-width:720px;padding:18px 14px;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif}
+h1{font-size:24px;margin:0 0 10px}h2{font-size:18px;margin:22px 0 8px}
+.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
+input,select,button{box-sizing:border-box;width:100%;font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:7px}
+button{margin-top:10px;font-weight:600}
+pre{white-space:pre-wrap;word-break:break-word;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit}
+canvas{width:100%;background:var(--card);border:1px solid var(--line);border-radius:8px}
+#live{font-size:17px;font-weight:600;margin:10px 0 0}
+</style>
+</head>
+<body>
+<h1>现货网格模拟（虚拟资金）</h1>
+<div class="g">
+<label>代币<input id="coin" value="BTC"></label>
+<label>行情网络<select id="net"><option value="testnet" selected>币安测试网</option><option value="mainnet">币安正式网</option></select></label>
+<label>K 线周期（回测）<select id="iv"><option>1m</option><option>5m</option><option selected>15m</option><option>1h</option><option>4h</option></select></label>
+<label>回测 K 线数<select id="bars"><option>1000</option><option selected>3000</option><option>5000</option></select></label>
+<label>网格范围 ±%<input id="range" type="number" value="5" step="0.5"></label>
+<label>网格数<input id="grids" type="number" value="10"></label>
+<label>止损：低于起始价 %（0 关闭）<input id="stop" type="number" value="8" step="0.5"></label>
+<label>虚拟本金 USDT<input id="cap" type="number" value="10000"></label>
+<label>手续费 %<input id="fee" type="number" value="0.1" step="0.01"></label>
+<label>滑点 %<input id="slip" type="number" value="0.05" step="0.01"></label>
+<label>模拟交易间隔<select id="tick"><option value="0">实时（触线即成交）</option><option value="1">每 1 分钟</option><option value="3">每 3 分钟</option><option value="5" selected>每 5 分钟</option><option value="15">每 15 分钟</option><option value="30">每 30 分钟</option><option value="60">每 60 分钟</option></select></label>
+</div>
+<div id="live">实时价：连接中…</div>
+<button id="bt">运行回测</button>
+<button id="sim">开始新模拟（从现在起）</button>
+<pre id="out">还没有结果。</pre>
+<div id="cap1"></div>
+<canvas id="cv" width="700" height="420" role="img" aria-label="价格买卖点和资金曲线"></canvas>
+<button id="csv">导出交易记录 CSV</button>
+<pre id="trades">还没有交易。</pre>
+
+<h2>AI 复盘</h2>
+<div class="g">
+<label>接口地址<input id="url" placeholder="完整的 chat/completions 地址"></label>
+<label>模型名<input id="model"></label>
+<label>API Key<input id="key" type="password"></label>
+<label>自动复盘<select id="every"><option value="0">关闭</option><option value="60">每 1 小时</option><option value="240">每 4 小时</option><option value="1440">每天</option></select></label>
+</div>
+<button id="ai">现在复盘一次</button>
+<pre id="log">还没有复盘记录。</pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const keep=['coin','net','iv','bars','range','grids','stop','cap','fee','slip','tick','url','model'];
+let sim=null,history_=[],last=[],busy=false,showing=false,timer,btText='',view='sim';
+let ws=null,wsKey='',livePx=0,liveAt=0,lastCheckAt=0;
+try{const s=JSON.parse(localStorage.getItem('grid')||'{}');keep.forEach(k=>{if(s[k]!=null)$(k).value=s[k]});sim=s.sim2||null;history_=s.hist||[]}catch(e){}
+function save(){try{const s={sim2:sim,hist:history_};keep.forEach(k=>s[k]=$(k).value);localStorage.setItem('grid',JSON.stringify(s))}catch(e){}}
+function cfg(){return{coin:$('coin').value.trim().toUpperCase(),net:$('net').value,iv:$('iv').value,bars:+$('bars').value,range:+$('range').value,grids:Math.round(+$('grids').value),stop:+$('stop').value,cap:+$('cap').value,fee:+$('fee').value/100,slip:+$('slip').value/100,tickMin:+$('tick').value}}
+function check(c){
+  if(!(c.range>0&&c.range<90&&c.grids>=2&&c.grids<=200&&c.cap>0&&c.fee>=0&&c.slip>=0))throw new Error('请检查范围、网格数、本金、手续费和滑点');
+  if(!(c.stop===0||(c.stop>c.range&&c.stop<100)))throw new Error('止损百分比要大于网格范围，或填 0 关闭');
+}
+const baseOf=net=>net==='mainnet'?'https://api.binance.com':'https://testnet.binance.vision';
+async function page(c,q){
+  const r=await fetch(`${baseOf(c.net)}/api/v3/klines?symbol=${c.coin}USDT&interval=${c.iv}&limit=1000&${q}`);
+  if(!r.ok)throw new Error('行情读取失败，请检查代币名称和网络');
+  return r.json();
+}
+async function ticker(c){
+  const r=await fetch(`${baseOf(c.net)}/api/v3/ticker/price?symbol=${c.coin}USDT`);
+  if(!r.ok)throw new Error('实时价读取失败，请检查代币名称和网络');
+  return +(await r.json()).price;
+}
+const closed=d=>d.filter(k=>k[6]<Date.now()).map(k=>({t:k[0],o:+k[1],h:+k[2],l:+k[3],c:+k[4]}));
+async function recent(c){
+  let all=[],end=Date.now();
+  while(all.length<c.bars){const d=await page(c,'endTime='+end);if(!d.length)break;all=d.concat(all);end=d[0][0]-1;if(d.length<1000)break}
+  return closed(all.slice(-c.bars));
+}
+function run(k,c){
+  const start=k[0].o,lo=start*(1-c.range/100),step=Math.pow((1+c.range/100)/(1-c.range/100),1/c.grids);
+  const lot=c.cap/c.grids,held=Array(c.grids).fill(0),trades=[],eq=[],stopPx=c.stop?start*(1-c.stop/100):0;
+  let cash=c.cap,peak=c.cap,dd=0,value=c.cap,stopped=false;
+  const sell=(i,p,t,why)=>{const px=p*(1-(c.slip||0)),q=held[i];cash+=q*px*(1-c.fee);held[i]=0;trades.push({t,side:why,p:px,q})};
+  for(const b of k){
+    if(!stopped){
+      for(let i=0;i<c.grids;i++){
+        const buy=lo*step**i;
+        if(held[i]){if(b.h>=buy*step)sell(i,Math.max(b.o,buy*step),b.t,'卖')}
+        else if(b.l<=buy&&cash>=lot-1e-6){const px=Math.min(b.o,buy)*(1+(c.slip||0)),q=lot*(1-c.fee)/px;held[i]=q;cash-=lot;trades.push({t:b.t,side:'买',p:px,q})}
+      }
+      if(stopPx&&b.l<=stopPx){held.forEach((q,i)=>{if(q)sell(i,Math.min(b.o,stopPx),b.t,'止损')});stopped=true}
+    }
+    value=cash+held.reduce((a,x)=>a+x,0)*b.c;eq.push(value);
+    peak=Math.max(peak,value);dd=Math.max(dd,1-value/peak);
+  }
+  return{ret:(value/c.cap-1)*100,hold:(k.at(-1).c/start-1)*100,dd:dd*100,trades,eq,stopped};
+}
+// 实时模拟引擎：按当前市价检查一轮，买卖都以市价成交（加滑点/手续费）
+function checkSim(s,price,now){
+  const lo=s.startPx*(1-s.range/100),step=Math.pow((1+s.range/100)/(1-s.range/100),1/s.grids);
+  const lot=s.cap/s.grids,stopPx=s.stop?s.startPx*(1-s.stop/100):0;
+  const sell=(i,why)=>{const px=price*(1-(s.slip||0)),q=s.held[i];s.cash+=q*px*(1-s.fee);s.held[i]=0;s.trades.push({t:now,side:why,p:px,q})};
+  if(!s.stopped){
+    for(let i=0;i<s.grids;i++){
+      const buy=lo*step**i;
+      if(s.held[i]){if(price>=buy*step)sell(i,'卖')}
+      else if(price<=buy&&s.cash>=lot-1e-6){const px=price*(1+(s.slip||0)),q=lot*(1-s.fee)/px;s.held[i]=q;s.cash-=lot;s.trades.push({t:now,side:'买',p:px,q})}
+    }
+    if(stopPx&&price<=stopPx){s.held.forEach((q,i)=>{if(q)sell(i,'止损')});s.stopped=true}
+  }
+  s.value=s.cash+s.held.reduce((a,x)=>a+x,0)*price;
+  s.peak=Math.max(s.peak,s.value);s.dd=Math.max(s.dd,1-s.value/s.peak);
+  s.hist.push({t:now,p:price,v:s.value});
+  if(s.hist.length>5000)s.hist.splice(0,s.hist.length-5000);
+  return s;
+}
+const text=r=>`收益率：${r.ret.toFixed(2)}%\n同期持币：${r.hold.toFixed(2)}%\n最大回撤：${r.dd.toFixed(2)}%\n成交次数：${r.trades.length}${r.stopped?'\n已触发止损，停止交易':''}`;
+function simResult(s){
+  return{ret:(s.value/s.cap-1)*100,hold:(livePx/s.startPx-1)*100,dd:s.dd*100,trades:s.trades,stopped:s.stopped};
+}
+function draw(k,r,title){
+  const g=$('cv').getContext('2d'),css=n=>getComputedStyle(document.documentElement).getPropertyValue(n);
+  g.clearRect(0,0,700,420);
+  const line=(a,top,h,label)=>{
+    let mn=Infinity,mx=-Infinity;a.forEach(v=>{mn=Math.min(mn,v);mx=Math.max(mx,v)});
+    const y=v=>top+h-(v-mn)/(mx-mn||1)*h,x=i=>i/(a.length-1||1)*690+5;
+    g.strokeStyle=g.fillStyle=css('--ink');g.beginPath();a.forEach((v,i)=>g.lineTo(x(i),y(v)));g.stroke();
+    g.fillText(`${label}  最高 ${+mx.toFixed(4)}  最低 ${+mn.toFixed(4)}`,6,top-6);
+    return{x,y};
+  };
+  const m=line(k.map(b=>b.c),20,240,'价格（绿点买，橙点卖）'),idx=new Map(k.map((b,i)=>[b.t,i]));
+  r.trades.forEach(t=>{if(idx.has(t.t)){g.fillStyle=css(t.side==='买'?'--buy':'--sell');g.fillRect(m.x(idx.get(t.t))-2,m.y(t.p)-2,4,4)}});
+  line(r.eq,290,120,'资金');
+  $('cap1').textContent=title;
+  last=r.trades;
+  $('trades').textContent=last.slice(-20).reverse().map(t=>`${new Date(t.t).toLocaleString()}  ${t.side}  价格 ${+t.p.toPrecision(7)}  数量 ${+t.q.toPrecision(5)}`).join('\n')||'还没有交易。';
+}
+function render(){
+  let s=btText;
+  if(sim){
+    const every=sim.tickMin?`每 ${sim.tickMin} 分钟检查`:'实时触线成交';
+    s+=(s?'\n\n':'')+`模拟（${sim.coin}，${sim.net==='mainnet'?'正式网':'测试网'}，${every}，自 ${new Date(sim.start).toLocaleString()}，起始价 ${+sim.startPx.toPrecision(7)}）：\n`+text(simResult(sim));
+    if(view==='sim'&&sim.hist.length){
+      const k=sim.hist.map(h=>({t:h.t,o:h.p,h:h.p,l:h.p,c:h.p}));
+      draw(k,{trades:sim.trades,eq:sim.hist.map(h=>h.v)},'图表：模拟（实时）');
+    }
+  }
+  $('out').textContent=s||'还没有结果。';
+}
+async function showBacktest(){
+  if(showing)return;showing=true;save();
+  try{
+    const c=cfg();check(c);
+    const k=await recent(c);if(!k.length)throw new Error('没有行情数据');
+    const r=run(k,c);
+    btText='回测：\n'+text(r);view='bt';
+    render();draw(k,r,'图表：回测');
+  }catch(e){$('out').textContent=e.message}
+  finally{showing=false}
+}
+function connectWS(){
+  const c=sim||cfg(),key=c.net+':'+c.coin;
+  if(key===wsKey&&ws&&ws.readyState<=1)return;
+  wsKey=key;if(ws)try{ws.close()}catch(e){}
+  const host=c.net==='mainnet'?'wss://stream.binance.com:9443':'wss://testnet.binance.vision';
+  ws=new WebSocket(`${host}/ws/${c.coin.toLowerCase()}usdt@miniTicker`);
+  ws.onmessage=e=>{
+    try{
+      const d=JSON.parse(e.data);livePx=+d.c;liveAt=Date.now();
+      $('live').textContent=`实时价：${c.coin}/USDT ${+livePx.toPrecision(7)}（${c.net==='mainnet'?'正式网':'测试网'}，${new Date(liveAt).toLocaleTimeString()}）`;
+      maybeCheck();
+    }catch(err){}
+  };
+  ws.onclose=()=>{if(wsKey===key)setTimeout(connectWS,3000)};
+  ws.onerror=()=>{try{ws.close()}catch(e){}};
+}
+function maybeCheck(){
+  if(!sim||sim.stopped||!livePx)return;
+  const now=Date.now(),gap=sim.tickMin?sim.tickMin*60000:1000;
+  if(now-lastCheckAt<gap)return;
+  lastCheckAt=now;
+  checkSim(sim,livePx,now);save();render();
+}
+async function ask(prompt){
+  const url=$('url').value.trim(),key=$('key').value.trim(),claude=url.includes('anthropic.com');
+  const headers={'content-type':'application/json'};
+  if(claude)Object.assign(headers,{'x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'});
+  else headers.authorization='Bearer '+key;
+  const r=await fetch(url,{method:'POST',headers,body:JSON.stringify({model:$('model').value.trim(),max_tokens:2000,messages:[{role:'user',content:prompt}]})});
+  if(!r.ok)throw new Error('AI 接口返回 '+r.status);
+  const d=await r.json();
+  return claude?d.content.map(x=>x.text||'').join(''):d.choices[0].message.content;
+}
+function market(k){
+  const rs=k.slice(1).map((b,i)=>b.c/k[i].c-1),mean=rs.reduce((a,x)=>a+x,0)/rs.length;
+  return{每根K线波动率百分比:+(Math.sqrt(rs.reduce((a,x)=>a+(x-mean)**2,0)/rs.length)*100).toFixed(3),区间涨跌百分比:+((k.at(-1).c/k[0].o-1)*100).toFixed(2),振幅百分比:+((Math.max(...k.map(b=>b.h))/Math.min(...k.map(b=>b.l))-1)*100).toFixed(2)};
+}
+async function review(){
+  if(busy)return;busy=true;save();
+  let msg;
+  try{
+    if(!$('url').value||!$('key').value||!$('model').value)throw new Error('请先填接口地址、模型名和 Key');
+    const c=cfg();check(c);
+    const k=await recent(c);if(k.length<200)throw new Error('数据太少，无法分段验证');
+    const cut=Math.floor(k.length*.55),size=Math.floor((k.length-cut)/3),train=k.slice(0,cut);
+    const folds=[0,1,2].map(i=>k.slice(cut+i*size,i===2?k.length:cut+(i+1)*size));
+    const t=run(train,c);
+    const reply=await ask(`复盘现货网格模拟。当前参数：范围±${c.range}%，网格数${c.grids}，止损${c.stop}%（0为关闭，否则必须大于范围），手续费${c.fee*100}%，滑点${c.slip*100}%。训练段行情：${JSON.stringify(market(train))}。结果：收益${t.ret.toFixed(2)}%，回撤${t.dd.toFixed(2)}%，成交${t.trades.length}次。最近复盘记录：${JSON.stringify(history_.slice(-5))}。只返回 JSON：{"range":数字,"grids":整数,"stop":数字,"reflection":"中文简短说明"}`);
+    const a=JSON.parse(reply.match(/\{[\s\S]*\}/)[0]);
+    const n={...c,range:+a.range,grids:Math.round(+a.grids),stop:+a.stop};check(n);
+    const old=folds.map(f=>run(f,c)),neu=folds.map(f=>run(f,n));
+    const sum=x=>x.reduce((s,r)=>s+r.ret,0),worst=x=>Math.max(...x.map(r=>r.dd));
+    const ok=neu.filter((r,i)=>r.ret>old[i].ret).length>=2&&sum(neu)>sum(old)&&worst(neu)<=worst(old);
+    if(ok){$('range').value=n.range;$('grids').value=n.grids;$('stop').value=n.stop}
+    const result=`三段收益 ${old.map(r=>r.ret.toFixed(2))} → ${neu.map(r=>r.ret.toFixed(2))}，最大回撤 ${worst(old).toFixed(2)}% → ${worst(neu).toFixed(2)}%，${ok?'采用':'不采用'}`;
+    history_=[...history_,{coin:c.coin,range:n.range,grids:n.grids,stop:n.stop,result}].slice(-20);
+    msg=`${a.reflection}\n建议：±${n.range}%，${n.grids} 格，止损 ${n.stop}%\n${result}`;
+    await showBacktest();
+  }catch(e){msg='复盘失败：'+e.message}
+  const prev=$('log').textContent;
+  $('log').textContent=new Date().toLocaleString()+'\n'+msg+(prev.startsWith('还没有')?'':'\n\n'+prev);
+  busy=false;
+}
+$('bt').onclick=showBacktest;
+$('ai').onclick=review;
+$('sim').onclick=async()=>{
+  try{
+    const c=cfg();check(c);
+    if(sim&&!confirm('会覆盖当前模拟记录，需要的话请先导出。继续吗？'))return;
+    const px=livePx&&wsKey===c.net+':'+c.coin?livePx:await ticker(c);
+    sim={...c,start:Date.now(),startPx:px,cash:c.cap,held:Array(c.grids).fill(0),trades:[],hist:[],peak:c.cap,dd:0,value:c.cap,stopped:false};
+    lastCheckAt=0;view='sim';save();connectWS();
+    checkSim(sim,px,Date.now());lastCheckAt=Date.now();save();render();
+  }catch(e){$('out').textContent=e.message}
+};
+$('csv').onclick=()=>{
+  const s='时间,方向,价格,数量\n'+last.map(t=>`${new Date(t.t).toISOString()},${t.side},${t.p},${t.q}`).join('\n');
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+s],{type:'text/csv'}));a.download='trades.csv';a.click();
+};
+$('every').onchange=()=>{clearInterval(timer);const m=+$('every').value;if(m)timer=setInterval(review,m*60000)};
+$('tick').onchange=()=>{save();if(sim){sim.tickMin=+$('tick').value;lastCheckAt=0;save();render()}};
+['coin','net'].forEach(id=>$(id).onchange=()=>{save();if(!sim)connectWS()});
+setInterval(()=>{ // WS 断线或长时间无推送时，用 REST 兜底刷新实时价并检查
+  if(Date.now()-liveAt>15000){
+    const c=sim||cfg();
+    ticker(c).then(px=>{livePx=px;liveAt=Date.now();
+      $('live').textContent=`实时价：${c.coin}/USDT ${+px.toPrecision(7)}（${c.net==='mainnet'?'正式网':'测试网'}，${new Date(liveAt).toLocaleTimeString()}）`;
+      maybeCheck();
+    }).catch(()=>{$('live').textContent='实时价：连接失败，请检查网络（地区限制或代币名称）'});
+  }else maybeCheck();
+},5000);
+connectWS();
+if(sim){lastCheckAt=0;render()}
+</script>
+</body>
+</html>
